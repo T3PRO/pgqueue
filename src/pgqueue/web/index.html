@@ -1,0 +1,135 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>pgqueue</title>
+<style>
+:root { color-scheme: light dark; --bg: #f5f7fa; --card: #fff; --ink: #18202b; --dim: #5b6778;
+  --line: #d9dfe7; --good: #2f6fbb; --bad: #c2452d; }
+@media (prefers-color-scheme: dark) { :root { --bg: #11161d; --card: #19212b; --ink: #e6ebf2;
+  --dim: #95a2b4; --line: #2c3746; --good: #6ba6e8; --bad: #f08a72; } }
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--ink); font: 15px/1.5 system-ui, sans-serif; }
+main { max-width: 1080px; margin: 0 auto; padding: 28px 20px 60px; }
+h1 { font-size: 22px; margin: 0; } h2 { font-size: 16px; margin: 32px 0 10px; }
+header { display: flex; justify-content: space-between; align-items: baseline; }
+.dim, th { color: var(--dim); } .bad { color: var(--bad); }
+.box { background: var(--card); border: 1px solid var(--line); border-radius: 8px; overflow-x: auto; }
+table { width: 100%; border-collapse: collapse; }
+th, td { text-align: left; padding: 9px 14px; border-bottom: 1px solid var(--line); vertical-align: top; }
+tr:last-child td { border-bottom: 0; } th { font-weight: 600; font-size: 13px; }
+.num { text-align: right; font-variant-numeric: tabular-nums; }
+code { font: 13px/1.45 ui-monospace, monospace; overflow-wrap: anywhere; }
+svg { display: block; width: 100%; height: 130px; } .chart { padding: 14px; }
+.legend { display: flex; gap: 18px; font-size: 13px; color: var(--dim); margin-top: 8px; }
+.legend i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 6px; }
+button { font: inherit; font-size: 13px; padding: 4px 12px; border-radius: 6px; cursor: pointer;
+  color: inherit; background: none; border: 1px solid var(--line); }
+button:hover { border-color: var(--good); } .empty { padding: 16px; color: var(--dim); }
+</style>
+</head>
+<body>
+<main>
+  <header><h1>pgqueue</h1><span class="dim" id="updated"></span></header>
+  <h2>Queues</h2><div class="box" id="queues"></div>
+  <h2>Finished jobs in the last 30 minutes</h2>
+  <div class="box chart"><svg id="chart" viewBox="0 0 900 130" preserveAspectRatio="none" role="img"></svg>
+    <div class="legend"><span><i style="background:var(--good)"></i>done</span>
+    <span><i style="background:var(--bad)"></i>dead</span><span id="peak"></span></div></div>
+  <h2>Dead jobs</h2><div class="box" id="dead"></div>
+  <h2>Schedules</h2><div class="box" id="schedules"></div>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const make = (tag, text = "", name = "") => {
+  const node = document.createElement(tag);
+  node.textContent = text;
+  if (name) node.className = name;
+  return node;
+};
+
+function table(target, heads, rows, empty) {
+  if (!rows.length) return $(target).replaceChildren(make("div", empty, "empty"));
+  const node = make("table");
+  const top = node.createTHead().insertRow();
+  heads.forEach(([text, name]) => top.append(make("th", text, name)));
+  const body = node.createTBody();
+  rows.forEach(cells => {
+    const row = body.insertRow();
+    cells.forEach((cell, i) => {
+      const box = make("td", "", heads[i][1]);
+      box.append(cell);
+      row.append(box);
+    });
+  });
+  $(target).replaceChildren(node);
+}
+
+function chart(minutes) {
+  const busiest = Math.max(...minutes.map(m => m.done + m.dead));
+  const peak = Math.max(1, busiest);
+  const width = 900 / minutes.length;
+  $("chart").replaceChildren(...minutes.flatMap((m, i) => {
+    let bottom = 130;
+    return [["done", "--good"], ["dead", "--bad"]].map(([key, color]) => {
+      const bar = document.createElementNS("http://www.w3.org/2000/svg", "rect");
+      const height = m[key] / peak * 126;
+      bottom -= height;
+      const values = { x: i * width + 2, y: bottom, width: width - 4, height };
+      Object.entries(values).forEach(([name, value]) => bar.setAttribute(name, value));
+      bar.style.fill = `var(${color})`;
+      const title = document.createElementNS("http://www.w3.org/2000/svg", "title");
+      title.textContent = `${new Date(m.minute).toLocaleTimeString()}: ${m[key]} ${key}`;
+      bar.append(title);
+      return bar;
+    });
+  }));
+  $("peak").textContent = `busiest minute: ${busiest.toLocaleString()}`;
+}
+
+const seconds = value => value < 1 ? "0 s" : value < 120 ? `${Math.round(value)} s` : `${Math.round(value / 60)} min`;
+const time = value => new Date(value).toLocaleString();
+
+async function retry(id, button) {
+  button.disabled = true;
+  const reply = await fetch(`/api/jobs/${id}/retry`, { method: "POST", headers: { "X-Pgqueue": "1" } });
+  if (reply.ok) return refresh();
+  button.replaceWith(make("span", (await reply.json()).detail, "bad"));
+}
+
+async function refresh() {
+  try {
+    const [overview, dead] = await Promise.all(
+      ["/api/overview", "/api/jobs?state=dead"].map(async url => {
+        const reply = await fetch(url);
+        if (!reply.ok) throw new Error(`the server answered ${reply.status}`);
+        return reply.json();
+      }));
+    table("queues", [["Queue"], ["Waiting", "num"], ["Running", "num"], ["Done", "num"], ["Dead", "num"],
+      ["Longest wait", "num"]], overview.queues.map(row => [row.queue, row.queued.toLocaleString(),
+      row.running.toLocaleString(), row.done.toLocaleString(), make("span", row.dead.toLocaleString(), row.dead ? "bad" : ""),
+      seconds(row.oldest_wait_seconds)]), "No jobs yet.");
+    chart(overview.minutes);
+    table("dead", [["Job"], ["Task"], ["Arguments"], ["Attempts", "num"], ["Last error"], [""]],
+      dead.map(job => {
+        const button = make("button", "Retry");
+        button.onclick = () => retry(job.id, button);
+        const error = make("code", (job.last_error || "").trim().split("\n").pop());
+        error.title = job.last_error || "";
+        return [String(job.id), job.task, make("code", JSON.stringify(job.payload)),
+          `${job.attempts} of ${job.max_attempts}`, error, button];
+      }), "No dead jobs.");
+    table("schedules", [["Name"], ["Cron"], ["Time zone"], ["Task"], ["Next run"]], overview.schedules
+      .map(row => [row.name, make("code", row.cron), row.timezone, row.task, time(row.next_run)]), "No schedules.");
+    $("updated").textContent = `updated ${new Date().toLocaleTimeString()}`;
+  } catch (error) {
+    $("updated").textContent = `not updating: ${error.message}`;
+  }
+}
+
+refresh();
+setInterval(refresh, 3000);
+</script>
+</body>
+</html>
